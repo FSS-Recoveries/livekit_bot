@@ -507,6 +507,73 @@ def _normalize_nigerian_phone(raw: str) -> str:
     return digits
 
 
+# Institution names come back from the backend API in ALL CAPS (e.g.
+# "BAOBAB", "AB MFB") — that storage format is correct and unrelated to this
+# fix; the list in prompt.txt's "Institutions Served" line matches it
+# deliberately and is left alone. The problem is downstream: that raw string
+# gets dumped verbatim into the LLM's context, which then echoes it back
+# verbatim in its spoken response, and Fish Audio TTS (the active engine
+# here — see the FallbackAdapter below) spells an all-caps token out
+# letter-by-letter the way it would a real acronym: correct for "FSS", wrong
+# for a real word like "Baobab", which should be spoken as a word.
+# Confirmed as the cause of "Baobab" being read out B-A-O-B-A-B on live
+# calls (Aethex feedback, Nov 2026). Title-casing fixes that for ordinary
+# names. The two explicit lists below are a deliberate, reviewable mapping
+# rather than a guessed heuristic (a vowel-presence guess got "MFI" wrong —
+# business confirmed Nov 2026 that "MFI" should be read as letters, not
+# expanded, unlike "MFB"): _SUFFIX_EXPANSIONS spells a suffix out as full
+# words because the letters alone read worse ("M-F-B" vs. "Micro Finance
+# Bank"); _LETTER_SPELL keeps a short token as spaced letters so the TTS
+# reads it as an initialism instead of mis-pronouncing it as a word. Extend
+# either list as new institutions turn up — same pattern as Kenya's
+# _SWAHILI_TTS_ENGLISH_TERMS list for loanwords.
+_INSTITUTION_SUFFIX_EXPANSIONS = {
+    "MFB": "Micro Finance Bank",
+}
+_INSTITUTION_LETTER_SPELL = {"AB", "MFI", "FSS"}
+
+
+def _format_institution_name(raw: str) -> str:
+    if not raw:
+        return raw
+    out = []
+    for word in raw.split():
+        key = word.upper()
+        if key in _INSTITUTION_SUFFIX_EXPANSIONS:
+            out.append(_INSTITUTION_SUFFIX_EXPANSIONS[key])
+        elif key in _INSTITUTION_LETTER_SPELL:
+            out.append(" ".join(key))
+        else:
+            out.append(word.capitalize())
+    return " ".join(out)
+
+
+# Ported from Kenya (va_bot_kenya.py's _round_currency_fields, Tobe's
+# feedback Oct 2026): the API can return amounts with kobo (e.g.
+# 45234.98) -- nobody needs to hear ".98" read aloud on a call, and the
+# prompt's "speak amounts in full words" rule gets needlessly long and
+# harder to parse by ear for a precise, non-round figure. This rounds the
+# actual amount Mary speaks, not just its presentation -- the kobo-level
+# difference is immaterial to the real debt. Same field names as Kenya's
+# backend (confirmed against prompt.txt's active_lead field guide).
+_CURRENCY_FIELDS_TO_ROUND = (
+    "final_balance",
+    "total_disbursement_amount",
+    "total_discount1",
+    "total_discount2",
+    "total_discount3",
+    "total_penalty_waiver",
+)
+
+
+def _round_currency_fields(active_lead: dict) -> None:
+    """Rounds active_lead's currency fields to the nearest whole naira, in place."""
+    for field in _CURRENCY_FIELDS_TO_ROUND:
+        value = active_lead.get(field)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            active_lead[field] = round(value)
+
+
 async def _fetch_customer_snapshot(phone_number: str) -> dict:
     """Fetches the customer snapshot for a (Nigerian-normalized) phone number.
 
@@ -519,7 +586,13 @@ async def _fetch_customer_snapshot(phone_number: str) -> dict:
     url = f"https://fss-api.onrender.com/customer_snapshot/{normalized}"
     resp = await asyncio.to_thread(requests.get, url, timeout=15)
     resp.raise_for_status()
-    return resp.json()
+    data = resp.json()
+    active_lead = data.get("active_lead")
+    if active_lead:
+        if active_lead.get("institution"):
+            active_lead["institution"] = _format_institution_name(active_lead["institution"])
+        _round_currency_fields(active_lead)
+    return data
 
 
 @function_tool(
