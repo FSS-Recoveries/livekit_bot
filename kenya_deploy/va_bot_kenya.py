@@ -1669,10 +1669,22 @@ async def entrypoint(ctx: JobContext):
             # WHEN a turn does land, for comparison against what was actually
             # said on the recording.
             print(f"[turn] conversation_item_added role={role} text={text!r}")
-            # Real progress, by either party -- resets the call-wide stall
-            # watchdog's clock and clears any in-progress recovery attempt.
-            last_progress_at = time.time()
-            stall_recovery_attempted_at = None
+            # Only the USER landing a real turn counts as progress here --
+            # not the assistant's own. Real Kenya calls (e.g. UKxm5X3ofz5s,
+            # mWN2NTSYkUvp, Dec 2026) showed the agent re-asking its own
+            # opening line 7-8 times over 5+ minutes with zero user turns,
+            # because the call-stall watchdog's own recovery action
+            # (session.interrupt + generate_reply, below) produces a new
+            # assistant conversation_item, which used to reset
+            # stall_recovery_attempted_at right back to None here -- so the
+            # watchdog could never reach "idle >= GIVEUP and a recovery was
+            # already attempted," only ever re-triggering recovery every
+            # ~25s forever. Resetting only on user turns lets the watchdog's
+            # own giveup ceiling actually fire when recovery doesn't produce
+            # a real response.
+            if role == "user":
+                last_progress_at = time.time()
+                stall_recovery_attempted_at = None
         # Belt-and-suspenders: a real assistant utterance just landed, so any
         # pending "Hmm" filler is moot. Cancelling only on the "speaking"
         # state transition isn't always enough — a slow/chunked TTS
@@ -1801,10 +1813,13 @@ async def entrypoint(ctx: JobContext):
             # generating/speaking) keeps running regardless, since it's
             # only ever cancelled by user-side signals below. Seen live: the
             # countdown from a prior check-in expired mid-reply and killed
-            # the call while the agent was still mid-sentence. Cancel it
-            # here too so a stale user-silence timer can never cut off a
-            # response the agent is actively giving.
-            _cancel_pending_silence_shutdown()
+            # the call while the agent was still mid-sentence. Cancel just
+            # that short countdown here -- not the full
+            # _cancel_pending_silence_shutdown, which would also wipe the
+            # hard cap below on the agent's own speech (see
+            # _cancel_short_silence_countdown's docstring for the real call
+            # this caused).
+            _cancel_short_silence_countdown()
             return
         if ev.new_state == "thinking":
             if hmm_filler_task is None or hmm_filler_task.done():
@@ -1834,11 +1849,25 @@ async def entrypoint(ctx: JobContext):
     # fires mid-detection.
     checked_in = False
 
+    def _cancel_short_silence_countdown() -> None:
+        """Cancels only the short per-blip countdown -- not checked_in, not
+        the hard cap. Safe to call from the agent's own "speaking"
+        transition (a stale countdown armed before this reply started must
+        not cut it off mid-sentence) without also defeating the hard cap,
+        which must stay armed through the agent's own speech -- see
+        _force_shutdown_after_extended_silence's docstring. Real Kenya calls
+        (UKxm5X3ofz5s, mWN2NTSYkUvp, Dec 2026) looped for 5+ minutes with the
+        agent repeatedly re-asking its opening line and zero user turns,
+        because the full cancel below used to run on every agent-speaking
+        transition too, wiping the hard cap before it ever reached 40s.
+        """
+        if silence_shutdown_task is not None and not silence_shutdown_task.done():
+            silence_shutdown_task.cancel()
+
     def _cancel_pending_silence_shutdown() -> None:
         nonlocal checked_in, silence_shutdown_task, silence_hard_cap_task
         checked_in = False
-        if silence_shutdown_task is not None and not silence_shutdown_task.done():
-            silence_shutdown_task.cancel()
+        _cancel_short_silence_countdown()
         # Confirmed real content -- the call is genuinely alive, so the hard
         # cap below (armed when the check-in first fired) no longer applies
         # either. It gets re-armed the next time checked_in goes True again.
