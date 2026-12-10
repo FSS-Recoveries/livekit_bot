@@ -1669,19 +1669,10 @@ async def entrypoint(ctx: JobContext):
             # WHEN a turn does land, for comparison against what was actually
             # said on the recording.
             print(f"[turn] conversation_item_added role={role} text={text!r}")
-            # Only the USER landing a real turn counts as progress here --
-            # not the assistant's own. Real Kenya calls (e.g. UKxm5X3ofz5s,
-            # mWN2NTSYkUvp, Dec 2026) showed the agent re-asking its own
-            # opening line 7-8 times over 5+ minutes with zero user turns,
-            # because the call-stall watchdog's own recovery action
-            # (session.interrupt + generate_reply, below) produces a new
-            # assistant conversation_item, which used to reset
-            # stall_recovery_attempted_at right back to None here -- so the
-            # watchdog could never reach "idle >= GIVEUP and a recovery was
-            # already attempted," only ever re-triggering recovery every
-            # ~25s forever. Resetting only on user turns lets the watchdog's
-            # own giveup ceiling actually fire when recovery doesn't produce
-            # a real response.
+            # The user landing a real turn always counts as progress. See
+            # below (in the near-duplicate check) for when an assistant
+            # turn does too -- a genuinely new assistant turn counts, a
+            # near-duplicate repeat of its own last turn doesn't.
             if role == "user":
                 last_progress_at = time.time()
                 stall_recovery_attempted_at = None
@@ -1714,6 +1705,22 @@ async def entrypoint(ctx: JobContext):
                     ))
             else:
                 consecutive_repeated_assistant_turns = 0
+                # A genuinely new (non-duplicate) assistant turn is real
+                # progress, even a long one -- it must reset the stall
+                # watchdog's clock so a single legitimate long reply isn't
+                # force-interrupted mid-sentence just for taking a while to
+                # speak. Real call BxEkn6qis32p (Dec 2026) got cut off
+                # exactly CALL_STALL_RECOVERY_SECONDS after the customer's
+                # last turn, mid-word, because only user turns reset the
+                # clock as of the Dec-9 fix above -- a long first-time reply
+                # was mistaken for a stall. Gating this on "not a
+                # near-duplicate" (rather than reverting to "any assistant
+                # turn resets it") keeps that Dec-9 fix intact: the
+                # OMARIBA/BxEkn6qis32p-style loop (the assistant repeating
+                # near-identical content with zero user turns) still won't
+                # reset the clock, since each repeat IS a near-duplicate.
+                last_progress_at = time.time()
+                stall_recovery_attempted_at = None
             last_assistant_utterance = normalized
 
     session.on("conversation_item_added", _on_conversation_item_added)
