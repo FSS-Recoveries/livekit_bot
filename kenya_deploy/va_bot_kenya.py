@@ -610,8 +610,8 @@ _END_CALL_MAX_RETRIES = 3
 # closing line explaining real consequences, and TTS generation has been
 # observed running slow under load ("flush audio emitter due to slow
 # audio generation" firing repeatedly even on healthy calls tonight).
-# Safe to loosen now that CALL_STALL_RECOVERY_SECONDS/GIVEUP_SECONDS
-# above provide a second, independent backstop against a genuinely stuck
+# Safe to loosen now that CALL_STALL_GIVEUP_SECONDS below provides a
+# second, independent backstop against a genuinely stuck
 # call -- this value only needs to guard end_call's own wait, not be the
 # only thing standing between a stall and an open line.
 _END_CALL_PLAYOUT_TIMEOUT_SECONDS = 30
@@ -1002,8 +1002,21 @@ OPENING_GIVEUP_WAV_PATH = os.path.join(os.getcwd(), "OpeningGiveUp.wav")
 # the last real conversation item landed, at all" -- see
 # _call_stall_watchdog. Starts once, the first time first_response_delivered
 # flips True; runs for the rest of the call.
+#
+# Deliberately does NOT try to nudge the model back to life first (no
+# forced session.interrupt()+generate_reply() "recovery" stage) -- an
+# earlier version did, and that's what caused two separate real-call bugs
+# (Dec 2026): forcing a reply with no new user input just made the model
+# re-ask/re-paraphrase its last question, which (a) looked like "progress"
+# and kept resetting this same watchdog's own state, so it could loop
+# forever re-triggering recovery instead of ever giving up (OMARIBA/
+# UKxm5X3ofz5s, mWN2NTSYkUvp -- 5+ minutes, zero user turns), and (b) could
+# fire mid-sentence during a long but perfectly healthy reply, force-
+# interrupting it and starting a second one over the top -- audible as two
+# overlapping voices (BxEkn6qis32p -- "two Shanice speaking"). Giving up
+# cleanly is simpler and can't cause either: it only ever ends a call that
+# was already going to time out anyway.
 CALL_STALL_CHECK_INTERVAL_SECONDS = 10
-CALL_STALL_RECOVERY_SECONDS = 25
 CALL_STALL_GIVEUP_SECONDS = 45
 # How long to wait after the "Are you still with me?" check-in before
 # giving up and hanging up, if the caller still hasn't responded.
@@ -1096,7 +1109,6 @@ async def entrypoint(ctx: JobContext):
     opening_watchdog_task: asyncio.Task | None = None
     call_stall_watchdog_task: asyncio.Task | None = None
     last_progress_at: float = time.time()
-    stall_recovery_attempted_at: float | None = None
     hmm_filler_task: asyncio.Task | None = None
     silence_shutdown_task: asyncio.Task | None = None
     silence_hard_cap_task: asyncio.Task | None = None
@@ -1618,45 +1630,32 @@ async def entrypoint(ctx: JobContext):
     async def _call_stall_watchdog() -> None:
         """Pure wall-clock backstop against the whole call freezing with
         no new conversation_item ever landing again -- see
-        CALL_STALL_RECOVERY_SECONDS above for why none of the event-driven
-        safety nets can be trusted to catch this on their own. Runs for
-        the rest of the call once started; doesn't care what state the
-        agent/user state machine thinks it's in, only how long it's been
-        since real progress was last confirmed.
+        CALL_STALL_GIVEUP_SECONDS above for why none of the event-driven
+        safety nets can be trusted to catch this on their own, and for why
+        this deliberately just gives up rather than trying to nudge the
+        model back to life first. Runs for the rest of the call once
+        started; doesn't care what state the agent/user state machine
+        thinks it's in, only how long it's been since real progress was
+        last confirmed.
         """
-        nonlocal stall_recovery_attempted_at
         while True:
             await asyncio.sleep(CALL_STALL_CHECK_INTERVAL_SECONDS)
             if ctx.room.connection_state != rtc.ConnectionState.CONN_CONNECTED:
                 return
             idle = time.time() - last_progress_at
-            if idle >= CALL_STALL_GIVEUP_SECONDS and stall_recovery_attempted_at is not None:
-                print(
-                    f"[call_stall_watchdog] no progress for {idle:.0f}s after "
-                    "recovery attempt; giving up"
-                )
+            if idle >= CALL_STALL_GIVEUP_SECONDS:
+                print(f"[call_stall_watchdog] no progress for {idle:.0f}s; giving up")
                 try:
                     await _play_wav_greeting(ctx.room, OPENING_GIVEUP_WAV_PATH)
                 except Exception as e:
                     print(f"[call_stall_watchdog] giveup clip failed: {e}")
-                ctx.shutdown(reason="call stalled mid-conversation; no response after recovery")
+                ctx.shutdown(reason="call stalled; no progress within giveup window")
                 asyncio.create_task(_ensure_call_ends(ctx))
                 return
-            elif idle >= CALL_STALL_RECOVERY_SECONDS and stall_recovery_attempted_at is None:
-                print(f"[call_stall_watchdog] no progress for {idle:.0f}s; attempting recovery")
-                stall_recovery_attempted_at = time.time()
-                try:
-                    await session.interrupt(force=True)
-                except Exception as e:
-                    print(f"[call_stall_watchdog] interrupt failed: {e}")
-                try:
-                    session.generate_reply()
-                except Exception as e:
-                    print(f"[call_stall_watchdog] generate_reply failed: {e}")
 
     def _on_conversation_item_added(ev):
         nonlocal hmm_filler_task, consecutive_greeting_only_turns
-        nonlocal last_progress_at, stall_recovery_attempted_at
+        nonlocal last_progress_at
         nonlocal consecutive_repeated_assistant_turns, last_assistant_utterance
         item = ev.item
         role = getattr(item, "role", None)
@@ -1669,13 +1668,12 @@ async def entrypoint(ctx: JobContext):
             # WHEN a turn does land, for comparison against what was actually
             # said on the recording.
             print(f"[turn] conversation_item_added role={role} text={text!r}")
-            # The user landing a real turn always counts as progress. See
-            # below (in the near-duplicate check) for when an assistant
-            # turn does too -- a genuinely new assistant turn counts, a
-            # near-duplicate repeat of its own last turn doesn't.
-            if role == "user":
-                last_progress_at = time.time()
-                stall_recovery_attempted_at = None
+            # Real progress, by either party -- resets the call-wide stall
+            # watchdog's clock. Safe for assistant turns too now that the
+            # watchdog no longer forces replies of its own (see
+            # CALL_STALL_GIVEUP_SECONDS) -- nothing can manufacture fake
+            # assistant "progress" to keep it from giving up anymore.
+            last_progress_at = time.time()
         # Belt-and-suspenders: a real assistant utterance just landed, so any
         # pending "Hmm" filler is moot. Cancelling only on the "speaking"
         # state transition isn't always enough — a slow/chunked TTS
@@ -1705,22 +1703,6 @@ async def entrypoint(ctx: JobContext):
                     ))
             else:
                 consecutive_repeated_assistant_turns = 0
-                # A genuinely new (non-duplicate) assistant turn is real
-                # progress, even a long one -- it must reset the stall
-                # watchdog's clock so a single legitimate long reply isn't
-                # force-interrupted mid-sentence just for taking a while to
-                # speak. Real call BxEkn6qis32p (Dec 2026) got cut off
-                # exactly CALL_STALL_RECOVERY_SECONDS after the customer's
-                # last turn, mid-word, because only user turns reset the
-                # clock as of the Dec-9 fix above -- a long first-time reply
-                # was mistaken for a stall. Gating this on "not a
-                # near-duplicate" (rather than reverting to "any assistant
-                # turn resets it") keeps that Dec-9 fix intact: the
-                # OMARIBA/BxEkn6qis32p-style loop (the assistant repeating
-                # near-identical content with zero user turns) still won't
-                # reset the clock, since each repeat IS a near-duplicate.
-                last_progress_at = time.time()
-                stall_recovery_attempted_at = None
             last_assistant_utterance = normalized
 
     session.on("conversation_item_added", _on_conversation_item_added)
